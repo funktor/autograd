@@ -1,0 +1,12 @@
+load("//rules/python:defs.bzl", "py_library")
+
+py_library(
+    name = "py_default_library",
+    srcs = ["setup.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@third_party_python_base//cython",
+        "@third_party_python_base//numpy",
+        "@third_party_python_base//setuptools",
+    ],
+)
