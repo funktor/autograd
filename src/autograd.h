@@ -50,6 +50,7 @@ class Node {
     public:
         int32_t param_id = -1;
         bool is_param = false;
+        bool is_constant = false;
         virtual ~Node(){};
         virtual Tensor forward(Tensor *inputs, const uint32_t num_params) {return Tensor();};
         virtual void backward(const Tensor &vjp) {};
@@ -70,6 +71,7 @@ class GraphContext {
         static uint32_t get_param_node_id(Node *node);
         static uint32_t get_num_params();
         static void reset_cache();
+        static void dealloc();
 };
 
 

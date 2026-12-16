@@ -5,6 +5,7 @@ AdamOptim::AdamOptim(const uint32_t num_params, const float learning_rate) {
     this->alpha = learning_rate;
     this->beta_1 = 0.9;
     this->beta_2 = 0.999;
+    this->epsilon = 1.0e-8;
     this->iter = 1;
     this->m = new Tensor[num_params];
     this->v = new Tensor[num_params];
@@ -34,12 +35,18 @@ Tensor *AdamOptim::optimize(Tensor *curr_values, Tensor *gradients) {
 
         Tensor a_m = mul_constant(m[i], beta_1);
         Tensor b_m = mul_constant(grad, 1.0-beta_1);
-        m[i] = add(a_m, b_m);
+        Tensor new_m = add(a_m, b_m);
+        delete[] m[i].shape;
+        delete[] m[i].values;
+        m[i] = new_m;
 
         Tensor a_v = mul_constant(v[i], beta_2);
         Tensor c_v = mul(grad, grad);
         Tensor b_v = mul_constant(c_v, 1.0-beta_2);
-        v[i] = add(a_v, b_v);
+        Tensor new_v = add(a_v, b_v);
+        delete[] v[i].shape;
+        delete[] v[i].values;
+        v[i] = new_v;
 
         Tensor m_alt = mul_constant(m[i], 1.0/(1.0-pow(beta_1, iter)));
         Tensor v_alt = mul_constant(v[i], 1.0/(1.0-pow(beta_2, iter)));

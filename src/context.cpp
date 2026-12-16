@@ -31,6 +31,32 @@ uint32_t GraphContext::get_num_params() {
 }
 
 void GraphContext::reset_cache() {
+    for (const auto& pair : fwd_cache) {
+        Tensor h = pair.second;
+        if (!pair.first->is_constant && !pair.first->is_param) {
+            delete[] h.shape;
+            delete[] h.values;
+        }
+    }
+
+    fwd_cache.clear();
+    gradients.clear();
+}
+
+void GraphContext::dealloc() {
+    for (const auto& pair : fwd_cache) {
+        delete pair.first;
+        Tensor h = pair.second;
+        delete[] h.shape;
+        delete[] h.values;
+    }
+
+    for (const auto& pair : gradients) {
+        Tensor h = pair.second;
+        delete[] h.shape;
+        delete[] h.values;
+    }
+
     fwd_cache.clear();
     gradients.clear();
 }

@@ -8,8 +8,12 @@ cimport numpy as cnp
 from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
 from libcpp cimport bool
+from libc.stdlib cimport malloc, free
+from libc.string cimport memcpy
+from libcpp.utility cimport pair
 
 cdef extern from "autograd.h":
+    Tensor axis_mean(const Tensor &a, const uint32_t axis)
     cdef struct Tensor:
         uint32_t *shape
         float *values
@@ -20,6 +24,7 @@ cdef extern from "autograd.h":
         Node() except +
         int32_t param_id
         bool is_param
+        bool is_constant
         Tensor forward(Tensor *inputs, const uint32_t num_params)
         void backward(const Tensor &vjp)
         void backward()
@@ -39,6 +44,9 @@ cdef extern from "autograd.h":
 
         @staticmethod
         void reset_cache()
+
+        @staticmethod
+        void dealloc()
 
 # Cython cannot declare static data members inside a cppclass, so expose them
 # as namespace-scoped variables (emitted as GraphContext::<name>).
@@ -140,125 +148,274 @@ cdef extern from "autograd.cpp":
     Tensor *backpropagate(Node &root)
 
 
+cdef Tensor convert_numpy_array_to_tensor(cnp.ndarray arr_in):
+    cdef cnp.ndarray arr = np.ascontiguousarray(arr_in, dtype=np.float32)
+    cdef uint32_t num_dims = arr.ndim
+
+    cdef size_t num_bytes_shape = num_dims * sizeof(uint32_t)
+    cdef uint32_t *shape = <uint32_t*>malloc(num_bytes_shape)
+    cdef uint32_t i
+    for i in range(num_dims):
+        shape[i] = arr.shape[i]
+
+    cdef uint32_t n = 1
+    for i in range(num_dims):
+        n *= arr.shape[i]
+
+    cdef size_t num_bytes = n * sizeof(float)
+    cdef float *values = <float*>malloc(num_bytes)
+    memcpy(values, cnp.PyArray_DATA(arr), num_bytes)
+
+    # The Tensor owns `shape` and `values`; release them with free_tensor().
+    cdef Tensor out = Tensor(shape, values, num_dims, 0.0)
+
+    return out
 
 
-# cdef class PyLSH:
-#     cdef int64_t hash_size
-#     cdef int64_t ndim
-#     cdef int64_t ntables
-#     cdef LSH* lsh
-
-#     def __cinit__(self, hash_size, ndim, ntables):
-#         self.lsh = new LSH(hash_size, ndim, ntables)
-
-#     def fit(
-#         self,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] embeddings,
-#         int64_t num_rows
-#     ):
-
-#         cdef float *embeddings_arr = &embeddings[0,0]
-#         self.lsh.fit(&embeddings_arr[0], num_rows)
+cdef void free_tensor(Tensor *t):
+    free(t.shape)
+    free(t.values)
+    t.shape = NULL
+    t.values = NULL
 
 
-#     def query(
-#         self,
-#         list words,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] embeddings,
-#         cnp.ndarray[cnp.float32_t, ndim=1, mode='c'] query_embedding,
-#         int64_t num_rows,
-#         int64_t k
-#     ):
-#         cdef float *embeddings_arr = &embeddings[0,0]
-#         cdef float *query_embedding_arr = &query_embedding[0]
-#         cdef KNN_OUT *knn = self.lsh.query(&embeddings_arr[0], &query_embedding_arr[0], num_rows, k)
-
-#         out = []
-#         for i in range(k):
-#             if knn[i].idx < len(words):
-#                 print(words[knn[i].idx], knn[i].score)
-#                 out += [(words[knn[i].idx], knn[i].score)]
-
-#         return out
-
-# cdef class PyKMeans:
-#     cdef int64_t nclusters
-#     cdef int64_t ndim
-#     cdef KMeans* kmeans
-
-#     def __cinit__(self, nclusters, ndim):
-#         self.kmeans = new KMeans()
-#         self.kmeans.initialize(nclusters, ndim)
-
-#     def fit(
-#         self,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] vectors,
-#         int64_t n,
-#         int64_t num_epochs
-#     ):
-#         cdef float *vectors_arr = &vectors[0,0]
-#         cdef KMeansObject out = self.kmeans.fit(&vectors_arr[0], n, num_epochs)
-
-#         assignments = [-1]*n
-#         for i in range(n):
-#             assignments[i] = out.assignments[i]
-
-#         return assignments
-
-#     def predict(
-#         self,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] vectors,
-#         int64_t n
-#     ):
-#         cdef float *vectors_arr = &vectors[0,0]
-#         cdef KMeansObject out = self.kmeans.predict(&vectors_arr[0], n)
-
-#         assignments = [-1]*n
-#         for i in range(n):
-#             assignments[i] = out.assignments[i]
-
-#         cost = 0.0
-#         for i in range(n):
-#             cost += out.min_cost[i]
-
-#         return assignments, cost
+cdef void free_tensors(Tensor *ts, size_t n):
+    cdef uint32_t i
+    for i in range(n):
+        free_tensor(&ts[i])
+    free(ts)
 
 
-# cdef class PyPQ:
-#     cdef int64_t num_clusters
-#     cdef int64_t ndim
-#     cdef int64_t num_partitions
-#     cdef PQ* pq
+cdef Tensor *convert_numpy_arrays_to_tensors(arrs):
+    cdef Tensor *out = <Tensor *>malloc(len(arrs) * sizeof(Tensor))
+    cdef uint32_t i
+    for i in range(len(arrs)):
+        arr:cnp.ndarray = arrs[i]
+        out[i] = convert_numpy_array_to_tensor(arr)
 
-#     def __cinit__(self, num_clusters, ndim, num_partitions, n_epochs):
-#         self.pq = new PQ(num_clusters, ndim, num_partitions, n_epochs)
-
-#     def fit(
-#         self,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] embeddings,
-#         int64_t num_rows
-#     ):
-
-#         cdef float *embeddings_arr = &embeddings[0,0]
-#         self.pq.fit(&embeddings_arr[0], num_rows)
+    return out
 
 
-#     def query(
-#         self,
-#         list words,
-#         cnp.ndarray[cnp.float32_t, ndim=2, mode='c'] embeddings,
-#         cnp.ndarray[cnp.float32_t, ndim=1, mode='c'] query_embedding,
-#         int64_t num_rows,
-#         int64_t k
-#     ):
-#         cdef float *embeddings_arr = &embeddings[0,0]
-#         cdef float *query_embedding_arr = &query_embedding[0]
-#         cdef KNN_OUT *knn = self.pq.query(&embeddings_arr[0], &query_embedding_arr[0], num_rows, k)
+cdef object tensor_to_numpy(Tensor *tensor):
+    """Copy a C Tensor into a new NumPy float32 array (does not take ownership)."""
+    cdef list shape = []
+    cdef uint32_t i
+    for i in range(tensor.num_dims):
+        shape.append(tensor.shape[i])
+    arr = np.empty(shape, dtype=np.float32)
+    cdef size_t n = arr.size
+    cdef float[::1] flat = arr.reshape(-1)
+    if n > 0:
+        memcpy(&flat[0], tensor.values, n * sizeof(float))
+    return arr
 
-#         out = []
-#         for i in range(k):
-#             if knn[i].idx < len(words):
-#                 print(words[knn[i].idx], knn[i].score)
-#                 out += [(words[knn[i].idx], knn[i].score)]
 
-#         return out
+def py_axis_mean(cnp.ndarray arr, uint32_t axis):
+    cdef Tensor out = axis_mean(convert_numpy_array_to_tensor(arr), axis)
+    return tensor_to_numpy(&out)
+
+# ParameterNode::forward caches inputs[param_id] by value in GraphContext::fwd_cache,
+# so the cached Tensor aliases our input buffers. They must stay alive until
+# backward is done, i.e. until the next forward() call.
+cdef Tensor *_live_inputs = NULL
+cdef size_t _live_inputs_n = 0
+
+
+cdef object run_forward(Node *node, inputs):
+    global _live_inputs, _live_inputs_n
+    if _live_inputs != NULL:
+        free_tensors(_live_inputs, _live_inputs_n)
+    _live_inputs_n = len(inputs)
+    _live_inputs = convert_numpy_arrays_to_tensors(inputs)
+    cdef Tensor result = node.forward(_live_inputs, GraphContext.get_num_params())
+    return tensor_to_numpy(&result)
+
+
+cdef class AG_Node:
+    cdef Node* node
+
+    def __cinit__(self):
+        self.node = NULL
+
+cdef class AG_ParameterNode(AG_Node):
+    def __cinit__(self):
+        self.node = new ParameterNode()
+
+cdef class AG_ConstantNode(AG_Node):
+    def __cinit__(self, value=None):
+        self.node = new ConstantNode()
+        if value is not None:
+            self.set_value(value)
+
+    def set_value(self, value):
+        (<ConstantNode*>self.node).constant_value = convert_numpy_array_to_tensor(value)
+
+cdef class AG_SumNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new SumNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_SubNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new SubNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_MulNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new MulNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_DotpNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new DotpNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_TransposeNode(AG_Node):
+    cdef uint32_t axis_a
+    cdef uint32_t axis_b
+
+    def __cinit__(self, AG_Node node_u, uint32_t axis_a, uint32_t axis_b):
+        self.node = new TransposeNode(node_u.node[0], axis_a, axis_b)
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_SoftmaxNode(AG_Node):
+    cdef uint32_t axis
+
+    def __cinit__(self, AG_Node node_u, uint32_t axis):
+        self.node = new SoftmaxNode(node_u.node[0], axis)
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_LeakyReluNode(AG_Node):
+    cdef float alpha
+
+    def __cinit__(self, AG_Node node_u, float alpha):
+        self.node = new LeakyReluNode(node_u.node[0], alpha)
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self, cnp.ndarray vjp):
+        return self.node.backward(convert_numpy_array_to_tensor(vjp))
+
+
+cdef class AG_MSENode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new MSENode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self):
+        return self.node.backward()
+
+
+cdef class AG_CategoricalCrossEntropyNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new CategoricalCrossEntropyNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self):
+        return self.node.backward()
+
+
+cdef class AG_BinaryCrossEntropyNode(AG_Node):
+    def __cinit__(self, AG_Node node_u, AG_Node node_v):
+        self.node = new BinaryCrossEntropyNode(node_u.node[0], node_v.node[0])
+
+    def forward(self, inputs):
+        return run_forward(self.node, inputs)
+
+    def backward(self):
+        return self.node.backward()
+
+
+cdef class AG_AdamOptimizer:
+    cdef AdamOptim* adam
+
+    def __cinit__(self, float learning_rate):
+        self.adam = new AdamOptim(GraphContext.get_num_params(), learning_rate)
+
+    def optimize(self, inputs, gradients):
+        cdef uint32_t n = GraphContext.get_num_params()
+        cdef Tensor *input_tensors = <Tensor*>malloc(n * sizeof(Tensor))
+        cdef uint32_t i
+
+        for i in range(n):
+            input_tensors[i] = convert_numpy_array_to_tensor(inputs[i])
+
+        cdef Tensor *gradient_tensors = <Tensor*>malloc(n * sizeof(Tensor))
+        for i in range(n):
+            gradient_tensors[i] = convert_numpy_array_to_tensor(gradients[i])
+
+        cdef list outputs = [None]*n
+        cdef Tensor *out = self.adam.optimize(input_tensors, gradient_tensors)
+        for i in range(n):
+            outputs[i] = tensor_to_numpy(&out[i])
+
+        # optimize() updates input_tensors in place and returns that same pointer,
+        # so `out` must not be freed separately.
+        free_tensors(input_tensors, n)
+        free_tensors(gradient_tensors, n)
+
+        return outputs
+
+cdef class AG_GraphContext:
+    @staticmethod
+    def init():
+        GraphContext.init()
+
+    @staticmethod
+    def reset_cache():
+        GraphContext.reset_cache()
+
+    @staticmethod
+    def dealloc():
+        GraphContext.dealloc()
+
+
+def py_backpropagate(AG_Node root):
+    cdef Tensor *out = backpropagate(root.node[0])
+    cdef uint32_t n = GraphContext.get_num_params()
+    cdef list res = []
+    cdef uint32_t i
+    for i in range(n):
+        res.append(tensor_to_numpy(&out[i]))
+    return res

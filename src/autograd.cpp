@@ -28,9 +28,10 @@ class ConstantNode : public Node {
     public:
         Tensor constant_value;
 
-        ConstantNode(){};
+        ConstantNode(){this->is_constant=true;};
         ConstantNode(Tensor &constant_value) {
             this->constant_value = constant_value;
+            this->is_constant=true;
         };
         ~ConstantNode(){};
 
