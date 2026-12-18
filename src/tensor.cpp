@@ -1,5 +1,24 @@
+/**
+ * tensor.cpp - raw-pointer tensor primitives used by the autograd graph.
+ *
+ * Conventions used throughout this file:
+ *  - Tensors are dense float32, stored row-major (C order).
+ *  - A Tensor owns `shape` and `values`, both allocated with new[]; release
+ *    them with delete_tensor(). Functions returning a Tensor return a freshly
+ *    allocated one that the caller owns.
+ *  - Binary element-wise ops use NumPy-style broadcasting (trailing dims
+ *    are aligned; a dim of size 1 is stretched).
+ *  - Most kernels are parallelised with OpenMP (omp_set_num_threads + parallel for).
+ *  - Argument checks are assert()s, so they vanish when built with -DNDEBUG.
+ */
 #include "autograd.h"
 
+/**
+ * Total number of elements of a tensor (product of all dims).
+ *
+ * @param a tensor whose shape is inspected
+ * @return product of shape[0..num_dims); 1 for a 0-d tensor
+ */
 uint32_t get_total_shape(const Tensor &a) {
     uint32_t n = 1;
     for (uint32_t i = 0; i < a.num_dims; i++) n *= a.shape[i];
@@ -7,6 +26,13 @@ uint32_t get_total_shape(const Tensor &a) {
 }
 
 
+/**
+ * Number of elements spanned by only the first `first_k_dims` dimensions.
+ *
+ * @param a tensor
+ * @param first_k_dims number of leading dims to multiply, 0 <= k <= a.num_dims
+ * @return product of shape[0..first_k_dims)
+ */
 uint32_t get_total_shape(const Tensor &a, const uint32_t first_k_dims) {
     assert((first_k_dims >= 0 && first_k_dims <= a.num_dims) && "Invalid value for first_k_dims.");
     uint32_t n = 1;
@@ -15,6 +41,13 @@ uint32_t get_total_shape(const Tensor &a, const uint32_t first_k_dims) {
 }
 
 
+/**
+ * Convert a flat (row-major) offset into a multi-dimensional index.
+ *
+ * @param a tensor providing the shape
+ * @param idx flat offset in [0, get_total_shape(a))
+ * @return new[]-allocated array of a.num_dims indices; caller must delete[] it
+ */
 uint32_t *get_indices(const Tensor &a, const uint32_t idx) {
     uint32_t *indices = new uint32_t[a.num_dims];
     uint32_t n = get_total_shape(a);
@@ -25,6 +58,7 @@ uint32_t *get_indices(const Tensor &a, const uint32_t idx) {
     uint32_t k = 0;
     uint32_t h = idx;
 
+    // Peel off one dimension at a time: m is the stride of dim k, h the remaining offset.
     while (k < a.num_dims) {
         m = m/a.shape[k];
         uint32_t u = h/m;
@@ -37,6 +71,13 @@ uint32_t *get_indices(const Tensor &a, const uint32_t idx) {
 }
 
 
+/**
+ * Inverse of get_indices(): multi-dimensional index -> flat row-major offset.
+ *
+ * @param a tensor providing the shape
+ * @param indices a.num_dims indices, one per dimension
+ * @return flat offset into a.values
+ */
 uint32_t get_flat_index(const Tensor &a, uint32_t *indices) {
     uint32_t n = get_total_shape(a);
     uint32_t m = n;
@@ -52,6 +93,14 @@ uint32_t get_flat_index(const Tensor &a, uint32_t *indices) {
 }
 
 
+/**
+ * Flat offset of `indices` in the tensor obtained by removing dimension `exclude_axis` from a.
+ *
+ * @param a tensor providing the shape
+ * @param indices a.num_dims indices (the entry at exclude_axis is ignored)
+ * @param exclude_axis dimension to drop, < a.num_dims
+ * @return flat offset in the reduced (num_dims-1) tensor
+ */
 uint32_t get_flat_index(const Tensor &a, uint32_t *indices, const uint32_t exclude_axis) {
     assert(exclude_axis < a.num_dims && "Invalid value for exclude_axis.");
 
@@ -68,10 +117,25 @@ uint32_t get_flat_index(const Tensor &a, uint32_t *indices, const uint32_t exclu
         }
     }
 
-    return get_flat_index(b, b_indices);
+    uint32_t res = get_flat_index(b, b_indices);
+
+    delete[] b.shape;
+    delete[] b_indices;
+
+    return res;
 }
 
 
+/**
+ * Map an index of a broadcast result back to an index of a (possibly smaller) operand.
+ *
+ * Dimensions are aligned from the right; missing leading dims get index 0.
+ *
+ * @param a operand being broadcast
+ * @param out_indices index into the broadcast result
+ * @param out_dim number of dims of the broadcast result
+ * @return new[]-allocated array of out_dim indices (size-1 dims map to 0); caller must delete[] it
+ */
 uint32_t *adjust_indices(const Tensor &a, uint32_t *out_indices, const uint32_t out_dim) {
     uint32_t *indices = new uint32_t[out_dim];
 
@@ -91,6 +155,13 @@ uint32_t *adjust_indices(const Tensor &a, uint32_t *out_indices, const uint32_t 
 }
 
 
+/**
+ * Check whether two tensors have identical rank and dimensions.
+ *
+ * @param a first tensor
+ * @param b second tensor
+ * @return true if the shapes are equal
+ */
 bool is_same_shape(const Tensor &a, const Tensor &b) {
     bool out = (a.num_dims == b.num_dims);
     if (!out) return out;
@@ -100,6 +171,14 @@ bool is_same_shape(const Tensor &a, const Tensor &b) {
 }
 
 
+/**
+ * Swap two axes of a tensor (generalised transpose), returning a copy.
+ *
+ * @param a input tensor
+ * @param axis_a first axis
+ * @param axis_b second axis
+ * @return new tensor with shape[axis_a] and shape[axis_b] exchanged
+ */
 Tensor transpose(const Tensor &a, const uint32_t axis_a, const uint32_t axis_b) {
     assert((axis_a < a.num_dims && axis_b < a.num_dims) && "Invalid axes values provided for transpose.");
 
@@ -124,15 +203,27 @@ Tensor transpose(const Tensor &a, const uint32_t axis_a, const uint32_t axis_b) 
         indices[axis_b] = h;
         uint32_t idx = get_flat_index(b, indices);
         b.values[idx] = a.values[i];
+        delete[] indices;
     }
 
     return b;
 }
 
 
+/**
+ * Generalised dot product / matrix multiplication.
+ *
+ * Cases: 1-D . 1-D -> scalar (stored in .scalar), N-D . 1-D -> contracts the last axis of a,
+ * N-D . M-D -> contracts the last axis of a with the second-to-last axis of b.
+ *
+ * @param a left operand
+ * @param b right operand
+ * @return new tensor; its shape is a.shape[:-1] + b.shape[:-2] + b.shape[-1:]
+ */
 Tensor dotp(const Tensor &a, const Tensor &b) {
     assert((a.num_dims > 0 && b.num_dims > 0) && "Invalid shapes for dot product.");
 
+    // Case 1: vector . vector -> scalar result (0-d tensor, value kept in c.scalar).
     if (a.num_dims == 1 && b.num_dims == 1) {
         assert(a.shape[0] == b.shape[0] && "Invalid shapes for dot product of 1-D vectors.");
 
@@ -144,6 +235,7 @@ Tensor dotp(const Tensor &a, const Tensor &b) {
         for (uint32_t i = 0; i < a.shape[0]; i++) c.scalar += a.values[i]*b.values[i];
         return c;
     }
+    // Case 2: matrix/tensor . vector -> contract a's last axis with the vector.
     else if (a.num_dims > 1 && b.num_dims == 1) {
         assert(a.shape[a.num_dims-1] == b.shape[0] && "Invalid shapes for dot product where b is 1-D vector.");
 
@@ -168,6 +260,7 @@ Tensor dotp(const Tensor &a, const Tensor &b) {
 
     assert(a.shape[a.num_dims-1] == b.shape[b.num_dims-2] && "Invalid shapes for dot product with a_dim > 1 and b_dim > 1.");
 
+    // Case 3: general N-D . M-D. Transpose b so the contracted axis is contiguous in memory.
     Tensor b_t = transpose(b, b.num_dims-1, b.num_dims-2);
 
     Tensor c;
@@ -179,6 +272,7 @@ Tensor dotp(const Tensor &a, const Tensor &b) {
     uint32_t n = get_total_shape(c);
     c.values = new float[n];
 
+    // n0: rows of a (all but last dim); p0: columns of b; m0: contracted length.
     uint32_t n0 = get_total_shape(a, a.num_dims-1);
     uint32_t p0 = get_total_shape(b_t, b_t.num_dims-1);
     uint32_t m0 = a.shape[a.num_dims-1];
@@ -193,13 +287,18 @@ Tensor dotp(const Tensor &a, const Tensor &b) {
         }
     }
 
-    delete[] b_t.shape;
-    delete[] b_t.values;
-
+    delete_tensor(b_t);
     return c;
 }
 
 
+/**
+ * Dot product applied independently to each slice along the leading (batch) axis.
+ *
+ * @param a left operand, shape (B, ...)
+ * @param b right operand, shape (B, ...)
+ * @return new tensor with shape (B, <per-sample result shape>)
+ */
 Tensor batched_dotp(const Tensor &a, const Tensor &b) {
     assert(a.shape[0] == b.shape[0] && "Tensors a and b have different batch dimensions.");
 
@@ -237,20 +336,24 @@ Tensor batched_dotp(const Tensor &a, const Tensor &b) {
 
         for (uint32_t j = 0; j < m; j++) out.values[i*m+j] = c.values[j];
 
-        delete[] a_new.shape;
-        delete[] a_new.values;
-
-        delete[] b_new.shape;
-        delete[] b_new.values;
-
-        delete[] c.shape;
-        delete[] c.values;
+        delete_tensor(a_new);
+        delete_tensor(b_new);
+        delete_tensor(c);
     }
 
     return out;
 }
 
 
+/**
+ * Build a 'broadcast shape' for a: left-pad a's shape with 1s up to c's rank.
+ *
+ * Only the shape is meaningful; free it with delete[] result.shape (not delete_tensor).
+ *
+ * @param a tensor to expand
+ * @param c tensor whose rank to match (rank(a) <= rank(c))
+ * @return tensor whose `shape` is allocated but `values` is left unset
+ */
 Tensor expand_shape(const Tensor &a, const Tensor &c) {
     assert(a.num_dims <= c.num_dims && "Tensor a should have lower or equal dimensions than c.");
     Tensor a_new;
@@ -267,6 +370,16 @@ Tensor expand_shape(const Tensor &a, const Tensor &c) {
 }
 
 
+/**
+ * Element-wise binary op with NumPy-style broadcasting.
+ *
+ * Division adds 1e-8 to the denominator to avoid division by zero.
+ *
+ * @param a left operand
+ * @param b right operand
+ * @param op one of "+", "-", "*", "/" (anything else behaves like "+")
+ * @return new tensor holding the broadcast result
+ */
 Tensor op_tensor(const Tensor &a, const Tensor &b, const std::string op) {
     Tensor c;
     c.num_dims = max(a.num_dims, b.num_dims);
@@ -276,6 +389,7 @@ Tensor op_tensor(const Tensor &a, const Tensor &b, const std::string op) {
     int32_t j = b.num_dims-1;
     int32_t k = c.num_dims-1;
 
+    // Walk both shapes from the right; each result dim is the larger (non-1) of the pair.
     while (i >= 0 && j >= 0) {
         assert((a.shape[i] == b.shape[j] || a.shape[i] == 1 || b.shape[j] == 1) && "Incompatible shapes for summation.");
         c.shape[k--] = max(a.shape[i--], b.shape[j--]);
@@ -292,6 +406,7 @@ Tensor op_tensor(const Tensor &a, const Tensor &b, const std::string op) {
 
     omp_set_num_threads(8);
     #pragma omp parallel for shared(a, b, c, a_new, b_new)
+    // For every output element, find the matching (broadcast) element of a and b.
     for (uint32_t i = 0; i < n; i++) {
         uint32_t *indices = get_indices(c, i);
         uint32_t *a_indices = adjust_indices(a, indices, c.num_dims);
@@ -317,63 +432,64 @@ Tensor op_tensor(const Tensor &a, const Tensor &b, const std::string op) {
 }
 
 
+/**
+ * Element-wise a + b (broadcasting).
+ *
+ * @param a left operand
+ * @param b right operand
+ * @return new tensor
+ */
 Tensor add(const Tensor &a, const Tensor &b) {
     return op_tensor(a, b, "+");
 }
 
 
+/**
+ * Element-wise a - b (broadcasting).
+ *
+ * @param a left operand
+ * @param b right operand
+ * @return new tensor
+ */
 Tensor subtract(const Tensor &a, const Tensor &b) {
     return op_tensor(a, b, "-");
 }
 
 
+/**
+ * Element-wise (Hadamard) product a * b (broadcasting).
+ *
+ * @param a left operand
+ * @param b right operand
+ * @return new tensor
+ */
 Tensor mul(const Tensor &a, const Tensor &b) {
     return op_tensor(a, b, "*");
 }
 
 
+/**
+ * Element-wise a / (b + 1e-8) (broadcasting).
+ *
+ * @param a numerator
+ * @param b denominator
+ * @return new tensor
+ */
 Tensor div(const Tensor &a, const Tensor &b) {
     return op_tensor(a, b, "/");
 }
 
 
-Tensor *prod(Tensor *a, Tensor *b, const uint32_t a_rows, const uint32_t a_cols, const uint32_t b_rows, const uint32_t b_cols) {
-    assert(a_cols == b_rows && "Invalid shapes for input Tensor arrays, a_cols != b_rows.");
-    Tensor *c = new Tensor[a_rows*b_cols];
-
-    for (uint32_t i = 0; i < a_rows; i++) {
-        for (uint32_t j = 0; j < b_cols; j++) {
-            uint32_t idx = i*b_cols + j;
-            for (uint32_t k = 0; k < a_cols; k++) {
-                std::cout << a[i*a_cols + k].shape[0] << " " << a[i*a_cols + k].shape[1] << " " << b[k*b_cols + j].shape[0] << " " << b[k*b_cols + j].shape[1] << std::endl;
-                if (k == 0) c[idx] = dotp(a[i*a_cols + k], b[k*b_cols + j]);
-                else {
-                    Tensor d = dotp(a[i*a_cols + k], b[k*b_cols + j]);
-                    assert(is_same_shape(c[idx], d) && "Shapes for tensors do not match for summation of values.");
-                    uint32_t n = get_total_shape(c[idx]);
-                    for (uint32_t h = 0; h < n; h++) c[idx].values[h] += d.values[h];
-                }
-            }
-        }
-    }
-
-    return c;
-}
-
-
-Tensor gemm(const Tensor &a, const Tensor &b, const Tensor &c, const float alpha, const float beta) {
-    Tensor d = dotp(a, b);
-    uint32_t n = get_total_shape(d);
-    for (uint32_t i = 0; i < n; i++) d.values[i] *= alpha;
-
-    Tensor e = {c.shape, c.values, c.num_dims, c.scalar};
-    n = get_total_shape(e);
-    for (uint32_t i = 0; i < n; i++) e.values[i] *= beta;
-
-    return add(d, e);
-}
-
-
+/**
+ * Numerically stable softmax along one axis.
+ *
+ * The axis is moved to the end (transpose), reduced, then moved back.
+ * Subtracting the per-row max before exp() avoids overflow.
+ *
+ * @param a input logits
+ * @param axis axis to normalise over
+ * @return new tensor, same shape as a; entries sum to 1 along `axis`
+ */
 Tensor softmax(const Tensor &a, const uint32_t axis) {
     assert(axis < a.num_dims && "Invalid value for axis in softmax.");
     Tensor b;
@@ -394,6 +510,7 @@ Tensor softmax(const Tensor &a, const uint32_t axis) {
     uint32_t p = b.shape[b.num_dims-1];
     uint32_t m = get_total_shape(b)/p;
 
+    // Pass 1: per-row maximum (for numerical stability).
     float *max_values = new float[m];
 
     omp_set_num_threads(8);
@@ -403,6 +520,7 @@ Tensor softmax(const Tensor &a, const uint32_t axis) {
         for (uint32_t j = 0; j < p; j++) max_values[i] = max(max_values[i], b.values[i*p + j]);
     }
 
+    // Pass 2: exponentiate (shifted by the row max) and accumulate the row sums.
     float *sum_values = new float[m];
 
     omp_set_num_threads(8);
@@ -421,11 +539,26 @@ Tensor softmax(const Tensor &a, const uint32_t axis) {
         for (uint32_t j = 0; j < p; j++) out.values[i*p + j] /= sum_values[i];
     }
 
-    if (axis < a.num_dims-1) out = transpose(out, axis, out.num_dims-1);
+    // Pass 3 (divide by the row sum) is done above; release the scratch buffers.
+    delete[] max_values;
+    delete[] sum_values;
+
+    if (axis < a.num_dims-1) {
+        delete_tensor(b);
+        return transpose(out, axis, out.num_dims-1);
+    }
+
     return out;
 }
 
 
+/**
+ * Leaky ReLU: x if x > 0 else alpha * x.
+ *
+ * @param a input
+ * @param alpha slope for negative inputs
+ * @return new tensor, same shape as a
+ */
 Tensor leakyrelu(const Tensor &a, const float alpha) {
     Tensor out;
     out.num_dims = a.num_dims;
@@ -442,6 +575,15 @@ Tensor leakyrelu(const Tensor &a, const float alpha) {
 }
 
 
+/**
+ * Per-sample mean-squared-error *sum* over all non-batch elements.
+ *
+ * Note: this is the sum of squared errors per sample (not divided by the feature count).
+ *
+ * @param pred predictions, shape (B, ...)
+ * @param actual targets, same shape as pred
+ * @return tensor of shape (B, 1): sum_j (pred-actual)^2 for each sample
+ */
 Tensor mse(const Tensor &pred, const Tensor &actual) {
     assert(is_same_shape(pred, actual) && "Tensor shapes unequal in MSE.");
     Tensor out;
@@ -465,6 +607,13 @@ Tensor mse(const Tensor &pred, const Tensor &actual) {
 }
 
 
+/**
+ * Per-sample categorical cross-entropy: -sum_j actual_j * log(pred_j + 1e-8).
+ *
+ * @param pred predicted probabilities, shape (B, C)
+ * @param actual one-hot / target distribution, same shape
+ * @return tensor of shape (B, 1)
+ */
 Tensor cat_cross_ent(const Tensor &pred, const Tensor &actual) {
     assert(is_same_shape(pred, actual) && "Tensor shapes unequal in MSE.");
     Tensor out;
@@ -488,6 +637,15 @@ Tensor cat_cross_ent(const Tensor &pred, const Tensor &actual) {
 }
 
 
+/**
+ * Per-sample binary cross-entropy summed over features.
+ *
+ * A 1e-8 epsilon is added inside each log() to avoid log(0).
+ *
+ * @param pred predicted probabilities in (0, 1), shape (B, ...)
+ * @param actual 0/1 targets, same shape
+ * @return tensor of shape (B, 1)
+ */
 Tensor bin_cross_ent(const Tensor &pred, const Tensor &actual) {
     assert(is_same_shape(pred, actual) && "Tensor shapes unequal in MSE.");
     Tensor out;
@@ -511,6 +669,13 @@ Tensor bin_cross_ent(const Tensor &pred, const Tensor &actual) {
 }
 
 
+/**
+ * Multiply every element by a scalar constant.
+ *
+ * @param a input
+ * @param constant scalar multiplier
+ * @return new tensor, same shape as a
+ */
 Tensor mul_constant(const Tensor &a, const float constant) {
     Tensor out;
     out.num_dims = a.num_dims;
@@ -527,6 +692,15 @@ Tensor mul_constant(const Tensor &a, const float constant) {
 }
 
 
+/**
+ * Mean of a tensor along one axis (that axis is removed).
+ *
+ * For axis < last the axis is first transposed to the end; the temporary is freed.
+ *
+ * @param a input tensor
+ * @param axis axis to average over
+ * @return new tensor with num_dims-1 dimensions
+ */
 Tensor axis_mean(const Tensor &a, const uint32_t axis) {
     Tensor b;
     if (axis < a.num_dims-1) b = transpose(a, axis, a.num_dims-1);
@@ -550,10 +724,18 @@ Tensor axis_mean(const Tensor &a, const uint32_t axis) {
         }
     }
 
+    if (axis < a.num_dims-1) delete_tensor(b);
     return out;
 }
 
 
+/**
+ * Deep-copy a tensor's shape (and optionally its values).
+ *
+ * @param a tensor to copy
+ * @param init_zero if true the copy's values are zero instead of a's values
+ * @return new tensor with the same shape as a
+ */
 Tensor copy_tensor(const Tensor &a, const bool init_zero) {
     Tensor b;
     b.num_dims = a.num_dims;
@@ -569,6 +751,13 @@ Tensor copy_tensor(const Tensor &a, const bool init_zero) {
 }
 
 
+/**
+ * Element-wise a ** power.
+ *
+ * @param a base tensor (must be > 0 where power < 0)
+ * @param power exponent
+ * @return new tensor, same shape as a
+ */
 Tensor power(const Tensor &a, const float power) {
     Tensor out;
     out.num_dims = a.num_dims;
@@ -588,6 +777,14 @@ Tensor power(const Tensor &a, const float power) {
 }
 
 
+/**
+ * Allocate n samples from the standard normal distribution N(0, 1).
+ *
+ * Seeded from std::random_device, so results differ between runs.
+ *
+ * @param n number of samples
+ * @return new[]-allocated float array of length n; caller must delete[] it
+ */
 float *get_random_normal(const uint32_t n) {
     float *out = new float[n];
     std::random_device rd;
@@ -599,7 +796,48 @@ float *get_random_normal(const uint32_t n) {
     return out;
 }
 
+/**
+ * Create a tensor that owns a deep copy of the given shape and values.
+ *
+ * @param shape array of num_dims dimension sizes (copied)
+ * @param values prod(shape) floats in row-major order (copied)
+ * @param num_dims rank of the tensor
+ * @return new tensor; free it with delete_tensor()
+ */
+Tensor create_tensor_from_values(const uint32_t *shape, const float *values, const uint32_t num_dims) {
+    Tensor out;
+    out.num_dims = num_dims;
+    out.shape = new uint32_t[out.num_dims];
+    for (uint32_t i = 0; i < out.num_dims; i++) out.shape[i] = shape[i];
 
+    uint32_t n = get_total_shape(out);
+    out.values = new float[n];
+    for (uint32_t i = 0; i < n; i++) out.values[i] = values[i];
+
+    return out;
+}
+
+/**
+ * Release the memory owned by a tensor (shape and values arrays).
+ *
+ * Only use on tensors whose buffers were allocated with new[].
+ *
+ * @param tensor tensor to free; its pointers are dangling afterwards
+ */
+void delete_tensor(Tensor &tensor) {
+    delete[] tensor.shape;
+    delete[] tensor.values;
+}
+
+
+/**
+ * Recursively format a tensor as a nested, NumPy-like bracketed string.
+ *
+ * @param a tensor to print
+ * @param indices scratch vector holding the index prefix chosen so far
+ * @param dim dimension currently being expanded
+ * @return formatted text for the sub-array rooted at `indices`
+ */
 std::string get_array_print(const Tensor &a, vector<uint32_t> &indices, const uint32_t dim) {
     if (dim == a.num_dims) {
         uint32_t b = get_flat_index(a, indices.data());
@@ -632,6 +870,11 @@ std::string get_array_print(const Tensor &a, vector<uint32_t> &indices, const ui
 }
 
 
+/**
+ * Print a tensor (or the scalar of a 0-d tensor) to stdout followed by a blank line.
+ *
+ * @param a tensor to print
+ */
 void print_tensor(const Tensor &a) {
     if (a.num_dims == 0) std::cout << a.scalar;
     else {
